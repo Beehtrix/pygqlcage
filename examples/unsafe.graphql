@@ -1,0 +1,9 @@
+query DeepAndBroad {
+  a1: login(user: "demo", password: "wrong")
+  a2: login(user: "demo", password: "wrong")
+  __schema {
+    types {
+      name
+    }
+  }
+}
