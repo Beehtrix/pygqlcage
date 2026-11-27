@@ -83,13 +83,12 @@ class GraphQLPolicy:
             "max_input_items",
             "max_string_length",
             "max_cost",
-            "max_findings",
             "max_batch_size",
             "max_variables_bytes",
         )
         for name in positive_fields:
             _validate_int(name, getattr(self, name), 1)
-        for name in ("max_duplicate_fields", "max_input_depth", "max_variables_depth"):
+        for name in ("max_duplicate_fields", "max_input_depth", "max_variables_depth", "max_findings"):
             _validate_int(name, getattr(self, name), 0)
         for name in ("allow_introspection", "allow_typename", "block_dangerous_names"):
             _validate_bool(name, getattr(self, name))
@@ -191,7 +190,12 @@ def normalize_policy(policy: Optional[object] = None, preset: Optional[str] = No
     elif isinstance(policy, GraphQLPolicy):
         resolved = policy
     elif isinstance(policy, Mapping):
-        resolved = GraphQLPolicy(**dict(policy))
+        values = dict(policy)
+        valid_policy_names = {field.name for field in dataclasses.fields(GraphQLPolicy)}
+        for key in values:
+            if key not in valid_policy_names:
+                raise _invalid_policy("unknown policy option " + repr(str(key)), str(key))
+        resolved = GraphQLPolicy(**values)
     else:
         raise _invalid_policy("policy must be a GraphQLPolicy, mapping, or None", "policy")
 

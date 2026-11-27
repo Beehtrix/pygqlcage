@@ -13,7 +13,10 @@ from .errors import GqlCageError
 from .model import GraphQLAuditReport, GraphQLFinding, GraphQLStats
 from .policy import PRESET_NAMES, normalize_policy
 
-_BIDI_CONTROLS = frozenset(chr(codepoint) for codepoint in list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)))
+_BIDI_CONTROLS = frozenset(
+    chr(codepoint)
+    for codepoint in [0x061C, 0x200E, 0x200F] + list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A))
+)
 
 
 def neutralize_text(value: Any) -> str:

@@ -166,7 +166,7 @@ class SourceHygieneTests(unittest.TestCase):
     def test_runtime_imports_are_stdlib_or_local(self):
         allowed = {
             '__future__', 'argparse', 'collections', 'dataclasses', 'functools', 'json', 'math',
-            'os', 're', 'sys', 'types', 'typing',
+            'os', 're', 'sys', 'types', 'typing', 'weakref',
         }
         offenders = []
         for path in sorted((ROOT / 'src' / 'pygqlcage').glob('*.py')):

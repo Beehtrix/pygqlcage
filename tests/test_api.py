@@ -203,7 +203,7 @@ _INVALID_POLICY_CASES = [
     ("max_input_items", 0),
     ("max_string_length", 0),
     ("max_cost", 0),
-    ("max_findings", 0),
+    ("max_findings", -1),
     ("max_batch_size", 0),
     ("max_variables_bytes", 0),
     ("max_duplicate_fields", -1),

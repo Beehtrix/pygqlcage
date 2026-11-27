@@ -56,13 +56,13 @@ def coerce_graphql_source(source: Any, max_bytes: int) -> Tuple[str, int]:
     elif isinstance(source, memoryview):
         try:
             byte_count = int(source.nbytes)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, NotImplementedError):
             raise GqlCageError(ERROR["INVALID_INPUT"], "memoryview input is no longer readable")
         if byte_count > max_bytes:
             raise GqlCageError(ERROR["MAX_BYTES"], "GraphQL input exceeds max_bytes", {"limit": max_bytes, "actual": byte_count})
         try:
             data = source.tobytes()
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, NotImplementedError):
             raise GqlCageError(ERROR["INVALID_INPUT"], "memoryview input is no longer readable")
     else:
         raise GqlCageError(ERROR["INVALID_INPUT"], "GraphQL input must be str, bytes, bytearray, or memoryview")

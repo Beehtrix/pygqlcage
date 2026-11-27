@@ -125,10 +125,6 @@ def _count_add(mapping: Dict[str, int], key: str, amount: int, cap: int) -> None
     mapping[key] = _sat_add(mapping.get(key, 0), amount, cap)
 
 
-def _merge_count_maps(target: Dict[str, int], source: Mapping[str, int], cap: int) -> None:
-    for key, value in source.items():
-        _count_add(target, key, value, cap)
-
 
 def _iter_selection_nodes(selection_set: SelectionSet) -> Iterator[object]:
     stack = list(reversed(selection_set.selections))
@@ -225,10 +221,8 @@ def _scan_expansion(selection_set: SelectionSet, resolver: Any, cap: int) -> _Ex
             metrics.fields = _sat_add(metrics.fields, 1, cap)
             if enclosing_depth == 0:
                 metrics.root_fields = _sat_add(metrics.root_fields, 1, cap)
-            _count_add(metrics.field_counts, node.name, 1, cap)
             if node.alias is not None:
                 metrics.aliases = _sat_add(metrics.aliases, 1, cap)
-                _count_add(metrics.alias_counts, node.name, 1, cap)
             directive_arguments, directive_input_items = _directive_input_stats(node.directives)
             metrics.directives = _sat_add(metrics.directives, len(node.directives), cap)
             metrics.arguments = _sat_add(metrics.arguments, len(node.arguments) + directive_arguments, cap)
@@ -255,8 +249,6 @@ def _scan_expansion(selection_set: SelectionSet, resolver: Any, cap: int) -> _Ex
                 metrics.input_items = _sat_add(metrics.input_items, expanded.input_items, cap)
                 if enclosing_depth == 0:
                     metrics.root_fields = _sat_add(metrics.root_fields, expanded.root_fields, cap)
-                _merge_count_maps(metrics.field_counts, expanded.field_counts, cap)
-                _merge_count_maps(metrics.alias_counts, expanded.alias_counts, cap)
                 depth = _sat_add(enclosing_depth, expanded.depth, cap)
                 if depth > metrics.depth:
                     metrics.depth = depth
@@ -314,12 +306,70 @@ def _find_fragment_cycle(fragments: Mapping[str, FragmentDefinition], dependenci
     return None
 
 
+def _count_selection_field_names(selection_set: SelectionSet, cap: int) -> Tuple[Dict[str, int], Dict[str, int]]:
+    field_counts: Dict[str, int] = {}
+    alias_counts: Dict[str, int] = {}
+    for node in _iter_selection_nodes(selection_set):
+        if isinstance(node, Field):
+            _count_add(field_counts, node.name, 1, cap)
+            if node.alias is not None:
+                _count_add(alias_counts, node.name, 1, cap)
+    return field_counts, alias_counts
+
+
+def _dependency_count_maps(dependencies: Mapping[str, Tuple[str, ...]]) -> Dict[str, Dict[str, int]]:
+    counts: Dict[str, Dict[str, int]] = {}
+    for name, edges in dependencies.items():
+        local: Dict[str, int] = {}
+        for dependency in edges:
+            local[dependency] = local.get(dependency, 0) + 1
+        counts[name] = local
+    return counts
+
+
+def _operation_count_maps(
+    operation: OperationDefinition,
+    fragments: Mapping[str, FragmentDefinition],
+    dependency_counts: Mapping[str, Mapping[str, int]],
+    fragment_order: Sequence[str],
+    fragment_field_counts: Mapping[str, Mapping[str, int]],
+    fragment_alias_counts: Mapping[str, Mapping[str, int]],
+    cap: int,
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    field_counts, alias_counts = _count_selection_field_names(operation.selection_set, cap)
+    multiplicities: Dict[str, int] = {}
+    for node in _iter_selection_nodes(operation.selection_set):
+        if isinstance(node, FragmentSpread) and node.name in fragments:
+            multiplicities[node.name] = _sat_add(multiplicities.get(node.name, 0), 1, cap)
+
+    if multiplicities:
+        for name in reversed(fragment_order):
+            amount = multiplicities.get(name, 0)
+            if not amount:
+                continue
+            for dependency, edge_count in dependency_counts.get(name, {}).items():
+                if dependency not in fragments:
+                    continue
+                added = _sat_mul(amount, edge_count, cap)
+                multiplicities[dependency] = _sat_add(multiplicities.get(dependency, 0), added, cap)
+
+        for name, amount in multiplicities.items():
+            if not amount:
+                continue
+            for field_name, count in fragment_field_counts.get(name, {}).items():
+                _count_add(field_counts, field_name, _sat_mul(amount, count, cap), cap)
+            for field_name, count in fragment_alias_counts.get(name, {}).items():
+                _count_add(alias_counts, field_name, _sat_mul(amount, count, cap), cap)
+    return field_counts, alias_counts
+
+
 def _compute_fragment_metrics(
     fragments: Mapping[str, FragmentDefinition],
     dependencies: Mapping[str, Tuple[str, ...]],
     cap: int,
-) -> Dict[str, _ExpansionMetrics]:
+) -> Tuple[Dict[str, _ExpansionMetrics], List[str]]:
     memo: Dict[str, _ExpansionMetrics] = {}
+    postorder: List[str] = []
     for start in fragments:
         if start in memo:
             continue
@@ -341,7 +391,8 @@ def _compute_fragment_metrics(
             metrics.arguments = _sat_add(metrics.arguments, directive_arguments, cap)
             metrics.input_items = _sat_add(metrics.input_items, directive_input_items, cap)
             memo[name] = metrics
-    return memo
+            postorder.append(name)
+    return memo, postorder
 
 
 def _is_dangerous_name(name: str) -> bool:
@@ -687,7 +738,13 @@ def _analyze_document(document: Document, policy: GraphQLPolicy) -> GraphQLAudit
             known_spreads.add(spread_name)
 
     frozen_dependencies = {name: tuple(values) for name, values in dependencies.items()}
+    dependency_counts = _dependency_count_maps(frozen_dependencies)
+    fragment_field_counts: Dict[str, Dict[str, int]] = {}
+    fragment_alias_counts: Dict[str, Dict[str, int]] = {}
+    for fragment_name, fragment in fragments.items():
+        fragment_field_counts[fragment_name], fragment_alias_counts[fragment_name] = _count_selection_field_names(fragment.selection_set, cap)
     cycle = _find_fragment_cycle(fragments, frozen_dependencies)
+    fragment_order: List[str] = []
     if cycle is not None:
         collector.add(
             ERROR["FRAGMENT_CYCLE"],
@@ -696,7 +753,7 @@ def _analyze_document(document: Document, policy: GraphQLPolicy) -> GraphQLAudit
         )
         fragment_metrics: Dict[str, _ExpansionMetrics] = {}
     else:
-        fragment_metrics = _compute_fragment_metrics(fragments, frozen_dependencies, cap)
+        fragment_metrics, fragment_order = _compute_fragment_metrics(fragments, frozen_dependencies, cap)
 
     operation_metrics: List[Tuple[OperationDefinition, _ExpansionMetrics]] = []
     total_expanded_fields = 0
@@ -710,6 +767,15 @@ def _analyze_document(document: Document, policy: GraphQLPolicy) -> GraphQLAudit
 
     for operation in operations:
         metrics = _scan_expansion(operation.selection_set, fragment_metrics.get, cap)
+        metrics.field_counts, metrics.alias_counts = _operation_count_maps(
+            operation,
+            fragments,
+            dependency_counts,
+            fragment_order,
+            fragment_field_counts,
+            fragment_alias_counts,
+            cap,
+        )
         operation_directives = list(operation.directives)
         for variable_definition in operation.variable_definitions:
             operation_directives.extend(variable_definition.directives)

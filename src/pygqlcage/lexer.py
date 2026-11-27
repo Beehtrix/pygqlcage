@@ -106,6 +106,9 @@ class Lexer:
             return ""
         return self.text[self.index]
 
+    def _current_is_digit(self) -> bool:
+        return self.index < self.length and self.text[self.index] in "0123456789"
+
     def _consume_character(self) -> str:
         character = self.text[self.index]
         self.index += 1
@@ -155,23 +158,23 @@ class Lexer:
         start = self.index
         if self._current() == "-":
             self._consume_character()
-        if self._current() not in "0123456789":
+        if not self._current_is_digit():
             raise self._error(ERROR["INVALID_NUMBER"], "number is missing digits", position, line, column)
         if self._current() == "0":
             self._consume_character()
-            if self._current() in "0123456789":
+            if self._current_is_digit():
                 raise self._error(ERROR["INVALID_NUMBER"], "number has a leading zero", position, line, column)
         else:
-            while self._current() in "0123456789":
+            while self._current_is_digit():
                 self._consume_character()
 
         is_float = False
         if self._current() == ".":
             is_float = True
             self._consume_character()
-            if self._current() not in "0123456789":
+            if not self._current_is_digit():
                 raise self._error(ERROR["INVALID_NUMBER"], "float fraction is missing digits", position, line, column)
-            while self._current() in "0123456789":
+            while self._current_is_digit():
                 self._consume_character()
 
         if self._current() in ("e", "E"):
@@ -179,9 +182,9 @@ class Lexer:
             self._consume_character()
             if self._current() in ("+", "-"):
                 self._consume_character()
-            if self._current() not in "0123456789":
+            if not self._current_is_digit():
                 raise self._error(ERROR["INVALID_NUMBER"], "float exponent is missing digits", position, line, column)
-            while self._current() in "0123456789":
+            while self._current_is_digit():
                 self._consume_character()
 
         trailing = self._current()
@@ -242,14 +245,14 @@ class Lexer:
             if escape != "u":
                 raise self._error(ERROR["INVALID_STRING_ESCAPE"], "string literal contains an invalid escape", position, line, column)
             self._consume_character()
-            first_value = self._read_unicode_escape_digits(position, line, column)
+            first_value, _first_fixed_width = self._read_unicode_escape_digits(position, line, column)
             if 0xD800 <= first_value <= 0xDBFF:
                 if not self.text.startswith("\\u", self.index):
                     raise self._error(ERROR["INVALID_UNICODE"], "string escape has an unpaired high surrogate", position, line, column)
                 self._consume_character()
                 self._consume_character()
-                second_value = self._read_unicode_escape_digits(position, line, column)
-                if not 0xDC00 <= second_value <= 0xDFFF:
+                second_value, second_fixed_width = self._read_unicode_escape_digits(position, line, column)
+                if not second_fixed_width or not 0xDC00 <= second_value <= 0xDFFF:
                     raise self._error(ERROR["INVALID_UNICODE"], "string escape has an unpaired high surrogate", position, line, column)
                 combined = 0x10000 + ((first_value - 0xD800) << 10) + (second_value - 0xDC00)
                 self._append_string_character(output, chr(combined), position, line, column)
@@ -259,7 +262,9 @@ class Lexer:
                 self._append_string_character(output, chr(first_value), position, line, column)
         raise self._error(ERROR["UNTERMINATED_STRING"], "string literal is not terminated", position, line, column)
 
-    def _read_unicode_escape_digits(self, position: int, line: int, column: int) -> int:
+    def _read_unicode_escape_digits(self, position: int, line: int, column: int) -> Tuple[int, bool]:
+        if self._current() == "{":
+            return self._read_variable_unicode_escape(position, line, column), False
         if self.index + 4 > self.length:
             raise self._error(ERROR["INVALID_STRING_ESCAPE"], "unicode escape is incomplete", position, line, column)
         digits = self.text[self.index:self.index + 4]
@@ -267,7 +272,27 @@ class Lexer:
             raise self._error(ERROR["INVALID_STRING_ESCAPE"], "unicode escape must contain four hex digits", position, line, column)
         for _ in range(4):
             self._consume_character()
-        return int(digits, 16)
+        return int(digits, 16), True
+
+    def _read_variable_unicode_escape(self, position: int, line: int, column: int) -> int:
+        self._consume_character()
+        value = 0
+        digits = 0
+        while self.index < self.length and self._current() != "}":
+            character = self._current()
+            if character not in _HEX_DIGITS:
+                raise self._error(ERROR["INVALID_STRING_ESCAPE"], "variable unicode escape must contain hex digits", position, line, column)
+            value = value * 16 + int(character, 16)
+            digits += 1
+            self._consume_character()
+            if value > 0x10FFFF:
+                raise self._error(ERROR["INVALID_UNICODE"], "unicode escape is outside the Unicode scalar range", position, line, column)
+        if not digits or self._current() != "}":
+            raise self._error(ERROR["INVALID_STRING_ESCAPE"], "variable unicode escape is incomplete", position, line, column)
+        self._consume_character()
+        if 0xD800 <= value <= 0xDFFF:
+            raise self._error(ERROR["INVALID_UNICODE"], "unicode escape must not be a surrogate", position, line, column)
+        return value
 
     def _read_block_string(self, position: int, line: int, column: int) -> str:
         self._consume_character()

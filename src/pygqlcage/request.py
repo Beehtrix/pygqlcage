@@ -38,13 +38,13 @@ def _coerce_json_text(payload: Any, max_bytes: int) -> Tuple[Optional[str], int]
     elif isinstance(payload, memoryview):
         try:
             byte_count = int(payload.nbytes)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, NotImplementedError):
             raise GqlCageError(ERROR["INVALID_INPUT"], "memoryview request body is no longer readable")
         if byte_count > max_bytes:
             raise GqlCageError(ERROR["MAX_BYTES"], "GraphQL request exceeds max_bytes", {"limit": max_bytes, "actual": byte_count})
         try:
             data = payload.tobytes()
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, NotImplementedError):
             raise GqlCageError(ERROR["INVALID_INPUT"], "memoryview request body is no longer readable")
     elif isinstance(payload, (RuntimeMapping, list, tuple)):
         return None, 0
@@ -89,7 +89,7 @@ def _validate_json_string(value: str, context: str) -> int:
     return size
 
 
-def _scan_json_value(value: Any, context: str, max_depth: int, max_bytes: int, max_items: int, max_string_length: int) -> Tuple[int, int, int]:
+def _scan_json_value(value: Any, context: str, max_depth: int, max_bytes: int, max_items: int, max_string_length: int, block_dangerous_names: bool) -> Tuple[int, int, int]:
     """Scan a decoded JSON value iteratively and return size, depth, and items."""
 
     size = 0
@@ -137,6 +137,8 @@ def _scan_json_value(value: Any, context: str, max_depth: int, max_bytes: int, m
                     key_size = _validate_json_string(key, context + " key")
                     if key_size > max_string_length:
                         raise GqlCageError(ERROR["MAX_STRING_LENGTH"], context + " key exceeds max_string_length", {"limit": max_string_length})
+                    if block_dangerous_names and _is_dangerous_name(key):
+                        raise GqlCageError(ERROR["DANGEROUS_NAME"], context + " contains a dangerous object key", {"name": key})
                     size += key_size + 4
                     stack.append((child, depth, False))
             else:
@@ -183,6 +185,13 @@ def _scan_json_value(value: Any, context: str, max_depth: int, max_bytes: int, m
 
 def _reject_json_constant(value: str) -> None:
     raise ValueError("non-standard JSON constant " + value)
+
+
+def _bounded_json_int(value: str) -> int:
+    digits = len(value) - (1 if value.startswith("-") else 0)
+    if digits > 4300:
+        raise ValueError("JSON integer exceeds the 4300 digit limit")
+    return int(value)
 
 
 def _object_without_duplicate_keys(pairs: Any) -> Dict[str, Any]:
@@ -245,6 +254,7 @@ def audit_graphql_request(request: Any, *, policy: Optional[object] = None, pres
                     text,
                     object_pairs_hook=_object_without_duplicate_keys,
                     parse_constant=_reject_json_constant,
+                    parse_int=_bounded_json_int,
                 )
             except (json.JSONDecodeError, ValueError) as error:
                 raise GqlCageError(ERROR["INVALID_REQUEST"], "GraphQL request body is not valid JSON", {"reason": str(error)})
@@ -335,6 +345,7 @@ def audit_graphql_request(request: Any, *, policy: Optional[object] = None, pres
                     resolved.max_variables_bytes,
                     resolved.max_input_items,
                     resolved.max_string_length,
+                    resolved.block_dangerous_names,
                 )
             extensions = item.get("extensions")
             if extensions is not None:
@@ -347,6 +358,7 @@ def audit_graphql_request(request: Any, *, policy: Optional[object] = None, pres
                     resolved.max_variables_bytes,
                     resolved.max_input_items,
                     resolved.max_string_length,
+                    resolved.block_dangerous_names,
                 )
         except GqlCageError as error:
             item_reports.append(GraphQLAuditReport(False, (_finding_from_error(error),), GraphQLStats(findings=1)))

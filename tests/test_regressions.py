@@ -1,9 +1,11 @@
 """Targeted regression tests for security-review findings."""
 from __future__ import annotations
 
+import dataclasses
+import time
 import unittest
 
-from pygqlcage import GqlCageError, audit_graphql, audit_graphql_request, get_preset
+from pygqlcage import GqlCageError, GraphQLPolicy, audit_graphql, audit_graphql_request, get_preset
 from pygqlcage.errors import PYGQLCAGE_ERROR_CODES as ERROR
 from helpers import GqlCageTestCase, codes
 
@@ -191,6 +193,142 @@ class AdditionalHardeningRegressionTests(unittest.TestCase):
     def test_very_large_integer_variable_fails_closed_without_raw_error(self):
         report = audit_graphql_request({'query': '{ a }', 'variables': {'x': 1 << 15000}})
         self.assertTrue(report.safe, report.to_dict())
+
+
+class RedTeamRegressionTests(unittest.TestCase):
+    def test_number_at_end_of_source_never_raises_index_error(self):
+        for source in ('4', '9', '-', '\ufeff62', '}7'):
+            report = audit_graphql(source)
+            self.assertFalse(report.safe)
+            self.assertTrue(report.findings)
+            self.assertTrue(report.findings[0].code.startswith('PYGQLCAGE_'))
+
+    def test_variable_width_unicode_escape_astral_and_leading_zeroes(self):
+        self.assertTrue(audit_graphql('{ f(a: "\\u{1F600}") }').safe)
+        self.assertTrue(audit_graphql('{ f(a: "\\u{0000000000000000000000000041}") }').safe)
+
+    def test_variable_width_unicode_escape_rejections_are_typed(self):
+        cases = (
+            ('{ f(a: "\\u{D800}") }', ERROR['INVALID_UNICODE']),
+            ('{ f(a: "\\u{110000}") }', ERROR['INVALID_UNICODE']),
+            ('{ f(a: "\\u{}") }', ERROR['INVALID_STRING_ESCAPE']),
+            ('{ f(a: "\\uD83D\\u{DE00}") }', ERROR['INVALID_UNICODE']),
+        )
+        for query, code in cases:
+            report = audit_graphql(query)
+            self.assertFalse(report.safe)
+            self.assertIn(code, codes(report))
+
+    def test_max_findings_zero_fails_closed_with_sentinel(self):
+        report = audit_graphql('{ __schema { types { name } } }', max_findings=0)
+        self.assertFalse(report.safe)
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.findings[0].code, ERROR['MAX_FINDINGS'])
+
+    def test_object_setattr_marker_cannot_bypass_policy_or_result_immutability(self):
+        policy = GraphQLPolicy()
+        object.__setattr__(policy, '_pygqlcage_constructing', True)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            object.__setattr__(policy, 'max_depth', 1)
+        report = audit_graphql('{ a }')
+        object.__setattr__(report.stats, '_pygqlcage_constructing', True)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            object.__setattr__(report.stats, 'cost', 0)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            object.__setattr__(report, 'safe', False)
+        import copy
+        import pickle
+        self.assertIs(copy.copy(policy), policy)
+        self.assertEqual(pickle.loads(pickle.dumps(policy)).max_depth, 10)
+        self.assertTrue(pickle.loads(pickle.dumps(report)).safe)
+
+    def test_policy_mapping_unknown_key_is_typed_error(self):
+        with self.assertRaises(GqlCageError) as caught:
+            audit_graphql('{ a }', policy={'unknown_limit': 1})
+        self.assertEqual(caught.exception.code, ERROR['INVALID_POLICY'])
+
+    def test_nested_dangerous_json_object_keys_rejected(self):
+        payloads = (
+            {'query': '{ a }', 'variables': {'x': {'__proto__': 1}}},
+            {'query': '{ a }', 'variables': {'x': [{'constructor': 1}]}},
+            {'query': '{ a }', 'extensions': {'x': {'prototype': 1}}},
+        )
+        for payload in payloads:
+            report = audit_graphql_request(payload)
+            self.assertFalse(report.safe)
+            self.assertIn(ERROR['DANGEROUS_NAME'], request_codes(report))
+
+    def test_nested_dangerous_json_keys_can_be_allowed_by_policy(self):
+        payload = {'query': '{ a }', 'variables': {'x': {'constructor': 1}}}
+        report = audit_graphql_request(payload, block_dangerous_names=False)
+        self.assertTrue(report.safe, report.to_dict())
+
+    def test_huge_json_integer_digit_string_is_consistently_rejected(self):
+        payload = '{"query":"{ a }","variables":{"x":' + ('9' * 10000) + '}}'
+        report = audit_graphql_request(payload, max_bytes=200000)
+        self.assertFalse(report.safe)
+        self.assertIn(ERROR['INVALID_REQUEST'], request_codes(report))
+
+    def test_strided_memoryview_uses_logical_bytes(self):
+        raw = bytearray(b'x' * 9)
+        raw[::2] = b'{ a }'
+        view = memoryview(raw)[::2]
+        self.assertFalse(view.contiguous)
+        self.assertTrue(audit_graphql(view).safe)
+
+    def test_wide_memoryview_nbytes_checked_before_copy(self):
+        import array
+        view = memoryview(array.array('H', [65, 66, 67, 68, 69]))
+        report = audit_graphql(view, max_bytes=9)
+        self.assertFalse(report.safe)
+        self.assertIn(ERROR['MAX_BYTES'], codes(report))
+
+    def test_multilevel_fragment_alias_counts_are_multiplicative(self):
+        query = (
+            'query { ...Mid ...Mid ...Mid } '
+            'fragment Mid on Query { ...Leaf ...Leaf } '
+            'fragment Leaf on Query { a0: login a1: login }'
+        )
+        report = audit_graphql(
+            query,
+            max_aliases=100,
+            max_aliases_per_field=100,
+            max_duplicate_fields=100,
+            max_expanded_fields=100,
+            max_root_fields=100,
+            max_cost=1000,
+        )
+        self.assertTrue(report.safe, [finding.to_dict() for finding in report.findings])
+        self.assertEqual(report.stats.expanded_fields, 12)
+        self.assertEqual(report.stats.aliases, 12)
+
+    def test_unique_field_fragment_chain_stays_near_linear(self):
+        length = 3200
+        parts = ['query { ...F0 }']
+        for index in range(length):
+            if index + 1 < length:
+                body = 'f%d { ...F%d }' % (index, index + 1)
+            else:
+                body = 'leaf%d' % index
+            parts.append('fragment F%d on Query { %s }' % (index, body))
+        started = time.monotonic()
+        report = audit_graphql(
+            ' '.join(parts),
+            max_bytes=2000000,
+            max_tokens=2000000,
+            max_depth=100000,
+            max_fragment_spreads=100000,
+            max_expanded_fields=4294967295,
+            max_aliases=4294967295,
+            max_aliases_per_field=4294967295,
+            max_duplicate_fields=4294967295,
+            max_root_fields=4294967295,
+            max_cost=4294967295,
+        )
+        elapsed = time.monotonic() - started
+        self.assertTrue(report.safe, [finding.to_dict() for finding in report.findings])
+        self.assertEqual(report.stats.expanded_fields, length)
+        self.assertLess(elapsed, 4.0)
 
 
 if __name__ == '__main__':
