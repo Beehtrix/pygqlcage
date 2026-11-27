@@ -6,6 +6,10 @@ Security fixes are applied to the latest released 1.x version.
 
 ## Reporting a vulnerability
 
+Report suspected vulnerabilities privately through GitHub Security Advisories:
+
+https://github.com/draarivpatel-ui/pygqlcage/security/advisories/new
+
 Do not open a public issue for a vulnerability that is not already public.
 Report it through the repository owner's private security channel or GitHub
 private vulnerability reporting when enabled.
